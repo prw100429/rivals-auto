@@ -1,0 +1,2 @@
+# rivals-auto
+gg야
