@@ -590,7 +590,7 @@ local function log(s)
     logs[#logs + 1] = string.format("%.1f %s", os.clock(), s)
     if #logs > 100 then table.remove(logs, 1) end
 end
-log("build 2.8.4-motion-recovery-population / 도착 Place="..tostring(game.PlaceId).." Job="..tostring(game.JobId))
+log("build 2.8.5-engine-activity-progress / 도착 Place="..tostring(game.PlaceId).." Job="..tostring(game.JobId))
 local function setStage(s, why)
     if stage ~= s or reason ~= why then log(s .. ": " .. why) end
     stage, reason = s, why
@@ -3654,6 +3654,13 @@ local function createNavigationV21()
         end
         return{x=best.x,z=best.z,changed=changed,stuck=state.recovering,style=style}
     end
+    function api:recoverMotion(now,position)
+        if not point(position)then return false end
+        state.anchor={x=position.X,y=position.Y,z=position.Z,at=now-1.4}
+        state.commit=nil;state.stairAttempted=nil;state.preferred=nil;state.turnAt=now
+        state.jumpAt=now
+        return true
+    end
     function api:takeJump(now)
         if not state.jumpPending or state.jumps>=2 or now<(state.jumpAt or 0)then return false end
         state.jumpPending=false;state.jumps=state.jumps+1;state.jumpAt=now+1.5
@@ -3853,6 +3860,12 @@ local function createWallRuntime(deps)
                 camera=context.camera,grounded=false,jumpEnvelope=envelope}
             if not deps.hazards:pathSafe(context.root.Position,direction,envelope.reach,jumpContext,now)then return false end
         end
+        return true
+    end
+    function api:recoverMotion(now,position)
+        if not navigation:recoverMotion(now,position)then return false end
+        probe:reset();policy:reset();sample,context,lastDecision=nil,nil,nil
+        self.preferredToken=nil;self.restartSlideAt=math.max(self.restartSlideAt,now+.15)
         return true
     end
     function api:restrictLateral()return false end
@@ -5394,7 +5407,7 @@ local function createAutomationUI(deps)
 end
 -- COMPACT-UI END
 
-    ui=createAutomationUI({parent=pg,Input=Input,connect=connect,cfg=cfg,version="2.8.4"})
+    ui=createAutomationUI({parent=pg,Input=Input,connect=connect,cfg=cfg,version="2.8.5"})
 end
 local gui,panel=ui.gui,ui.panel
 local startButton,stopButton,reportButton=ui.startButton,ui.stopButton,ui.reportButton
@@ -9110,6 +9123,225 @@ function bg.updateFFACombat(now)
 end
 -- FFA-FAST-COMBAT END
 
+do
+-- ENGINE-KEY-PULSE BEGIN
+local function createEngineKeyPulse(deps)
+    local api={}
+    local held,closed
+    function api:release()
+        if not held then return true end
+        local ok,value=pcall(held.backend.press,held.key,false)
+        if ok and value~=false then held=nil;return true end
+        self.lastError=tostring(value);return false
+    end
+    function api:pulse()
+        if closed then return false,"closed"end
+        if held then return false,"release-pending"end
+        local ok,key=pcall(deps.key)
+        if not ok or not key then return false,"unused-key-unavailable"end
+        for _,backend in ipairs(deps.backends)do
+            held={key=key,backend=backend}
+            local pressed,value=pcall(backend.press,key,true)
+            local released=self:release()
+            if not released then return false,"key-release-pending"end
+            if pressed and value~=false then return true,backend.name end
+            self.lastError=tostring(value)
+        end
+        return false,self.lastError or"engine-input-unavailable"
+    end
+    function api:destroy()
+        closed=true
+        for _=1,3 do if self:release()then break end end
+    end
+    return api
+end
+-- ENGINE-KEY-PULSE END
+
+-- ENGINE-ACTIVITY-GUARD BEGIN
+local function createEngineActivityGuard(deps)
+    local state={phase="waiting",pulses=0,failures=0,idleSignals=0,nextAt=0}
+    local alive=true
+    function state:onIdled(seconds,now)
+        if not alive then return end
+        self.idleSignals=self.idleSignals+1
+        self.engineIdleSeconds=seconds;self.lastIdleAt=now
+        self.nextAt=math.min(self.nextAt or now,math.max(now,(self.lastPulseAt or -100)+5,self.failureRetryAt or 0))
+    end
+    function state:update(now)
+        if not alive then return end
+        if deps.releasePending then
+            local released,value=pcall(deps.releasePending)
+            if not released or value==false then self.phase="release-pending";self.lastError=tostring(value);return end
+        end
+        if now<(self.checkAt or 0)then return end
+        self.checkAt=now+.25
+        local ok,c=pcall(deps.getContext)
+        if not ok or type(c)~="table"then self.phase="context-unavailable";return end
+        if c.enabled~=true then self.phase="off";self.nextAt=0;return end
+        if c.transitioning or c.capturingKey then self.phase="deferred";return end
+        if self.busy or now<(self.nextAt or 0)then return end
+        self.busy=true
+        local sent,result,backend=pcall(deps.pulse)
+        self.busy=false
+        if sent and result==true then
+            self.pulses=self.pulses+1;self.lastPulseAt=now;self.nextAt=now+60
+            self.phase="input-sent";self.backend=backend;self.lastError=nil;self.failureRetryAt=nil
+        else
+            self.failures=self.failures+1;self.nextAt=now+15;self.failureRetryAt=self.nextAt
+            self.phase="input-error";self.lastError=tostring(sent and backend or result)
+        end
+    end
+    function state:snapshot()
+        return {phase=self.phase,pulses=self.pulses,failures=self.failures,nextAt=self.nextAt,
+            backend=self.backend,lastPulseAt=self.lastPulseAt,idleSignals=self.idleSignals,
+            engineIdleSeconds=self.engineIdleSeconds,lastIdleAt=self.lastIdleAt,lastError=self.lastError}
+    end
+    function state:destroy()
+        if not alive then return end
+        alive=false;self.phase="closed"
+        if deps.releasePending then pcall(deps.releasePending)end
+    end
+    return state
+end
+-- ENGINE-ACTIVITY-GUARD END
+
+-- PROGRESS-WATCHDOG BEGIN
+local function createProgressWatchdog(deps)
+    local state={phase="waiting",repairs=0,restarts=0}
+    local alive=true
+    local function finite(v)return type(v)=="number"and v==v and math.abs(v)<math.huge end
+    function state:update(now)
+        if not alive or now<(self.checkAt or 0)then return end
+        self.checkAt=now+.25
+        local ok,c=pcall(deps.getContext)
+        if not ok or type(c)~="table"then self.phase="context-unavailable";return end
+        if c.enabled~=true then self.phase="off";self.anchor=nil;self.retryAt=0;self.stalledFor=0;return end
+        if c.transitioning or c.editing then self.phase="deferred";self.anchor=nil;return end
+        if c.running~=true then
+            self.anchor=nil;self.phase="restart-wait"
+            if c.canResume==true and now>=(self.restartAt or 0)then
+                self.restartAt=now+30;self.restarts=self.restarts+1
+                local resumed,value=pcall(deps.resume)
+                self.lastError=not resumed and tostring(value)or nil
+            end
+            return
+        end
+        if c.ready~=true or c.pendingCleanup or c.protected then
+            self.phase=c.pendingCleanup and"input-cleanup"or"game-wait";self.anchor=nil;return
+        end
+        local p=c.position
+        if not p or not finite(p.x)or not finite(p.y)or not finite(p.z)then self.phase="position-unavailable";self.anchor=nil;return end
+        local a=self.anchor
+        if not a or self.actor~=c.actor then
+            self.actor=c.actor;self.anchor={x=p.x,y=p.y,z=p.z,at=now};self.phase="observing";self.stalledFor=0;return
+        end
+        local dx,dz=p.x-a.x,p.z-a.z
+        if dx*dx+dz*dz>=.36 then self.anchor={x=p.x,y=p.y,z=p.z,at=now};self.phase="moving";self.stalledFor=0;return end
+        self.stalledFor=now-a.at
+        if self.stalledFor<3 or now<(self.retryAt or 0)then return end
+        self.retryAt=now+3.5
+        local repaired,value=pcall(deps.recover,now,c)
+        if repaired and value==true then
+            self.repairs=self.repairs+1;self.phase="recovering";self.lastRepairAt=now;self.lastError=nil
+        else self.phase="recovery-wait";self.lastError=not repaired and tostring(value)or nil end
+    end
+    function state:snapshot()
+        return {phase=self.phase,repairs=self.repairs,restarts=self.restarts,stalledFor=self.stalledFor,
+            lastRepairAt=self.lastRepairAt,lastError=self.lastError,retryAt=self.retryAt}
+    end
+    function state:destroy()alive=false;self.anchor=nil;self.phase="closed"end
+    return state
+end
+-- PROGRESS-WATCHDOG END
+
+
+do
+-- ACTIVITY-OWNER BEGIN
+local bootstrapIdentity=type(getthreadidentity)=="function"and getthreadidentity()or nil
+local function engineCall(fn,...)
+    local previous=type(getthreadidentity)=="function"and getthreadidentity()or nil
+    if bootstrapIdentity and previous~=bootstrapIdentity and type(setthreadidentity)=="function"then setthreadidentity(bootstrapIdentity)end
+    local result={pcall(fn,...)}
+    if previous and type(setthreadidentity)=="function"then
+        local restored,err=pcall(setthreadidentity,previous)
+        if not restored then return false,tostring(err)end
+    end
+    return result[1],result[2]
+end
+local backends={}
+if VIM and type(VIM.SendKeyEvent)=="function"then
+    backends[#backends+1]={name="engine-key",press=function(key,down)
+        local ok,err=engineCall(VIM.SendKeyEvent,VIM,down,key.code,false,game)
+        if not ok then error(err,0)end
+        return true
+    end}
+end
+local gotUser,virtualUser=pcall(game.GetService,game,"VirtualUser")
+if gotUser then
+    backends[#backends+1]={name="virtual-user-key",press=function(key,down)
+        if down then local ok,err=engineCall(virtualUser.CaptureController,virtualUser);if not ok then error(err,0)end end
+        local method=down and virtualUser.SetKeyDown or virtualUser.SetKeyUp
+        local ok,err=engineCall(method,virtualUser,key.hex)
+        if not ok then error(err,0)end
+        return true
+    end}
+end
+bg.activityPulse=createEngineKeyPulse({backends=backends,key=function()
+    for _,choice in ipairs({{"F15","0x7E"},{"F14","0x7D"},{"F13","0x7C"}})do
+        local code=Enum.KeyCode[choice[1]]
+        if choice[1]~=cfg.uiToggleKey and not Input:IsKeyDown(code)then return {name=choice[1],code=code,hex=choice[2]}end
+    end
+end})
+bg.activityGuard=createEngineActivityGuard({
+    releasePending=function()return bg.activityPulse:release()end,
+    pulse=function()return bg.activityPulse:pulse()end,
+    getContext=function()
+        local binding=bg.windowBinding and bg.windowBinding:snapshot()
+        return {enabled=alive and automationEnabled,transitioning=teleporting,
+            capturingKey=binding and binding.capturing==true}
+    end})
+bg.progressGuard=createProgressWatchdog({
+    getContext=function()
+        local transition=teleporting or recovery and recovery:connectionIssue()
+        local permitted=controlReady()
+        local c,h,root=character();local f=bg.fighter()
+        local mechanics=bg.module("Controllers/MechanicsController")
+        local ready=running and permitted and not transition and not bg.loadoutAwait
+            and h and h.Health>0 and root and matchUiState()=="active"and mechanics and mechanics.LocalFighter==f
+            and bg.callGame(mechanics.IsAlive,mechanics)==true
+            and bg.callGame(mechanics.IsFrozen,mechanics)~=true
+            and bg.callGame(mechanics.AreInputsDisabled,mechanics)~=true
+        local pending=bg.input:snapshot().pending>0 or bg.provider:snapshot().pendingCleanup
+        local tactics=bg.tactics and bg.tactics.output or{}
+        local p=root and root.Position
+        return {enabled=alive and automationEnabled,running=running,transitioning=transition,editing=not permitted,
+            canResume=not transition and permitted and bg.modes:isSupportedPlace(),ready=ready==true,
+            pendingCleanup=pending,protected=tactics.blockTraversal==true,actor=root,
+            position=p and{x=p.X,y=p.Y,z=p.Z}}
+    end,
+    resume=function()startRun();return running end,
+    recover=function(now,c)
+        local _,h,root=character()
+        if not root or not h or h.Health<=0 or not running or not controlReady()or matchUiState()~="active"then return false end
+        cancelWallCombo(now,"progress-recovery")
+        if bg.wall.cancelPending or bg.input:snapshot().pending>0 then return false end
+        cachedTarget=nil;scanAt=0
+        return bg.wall:recoverMotion(now,root.Position)
+    end})
+connect(me.Idled,function(seconds)if alive then bg.activityGuard:onIdled(seconds,os.clock())end end)
+function bg.updateActivityGuards(now)
+    if not alive or not bg.activityGuardsReady then return end
+    local ok,err=pcall(bg.activityGuard.update,bg.activityGuard,now)
+    if not ok then bg.activityError=tostring(err)end
+    ok,err=pcall(bg.progressGuard.update,bg.progressGuard,now)
+    if not ok then bg.progressError=tostring(err)end
+    local phase=bg.activityGuard:snapshot().phase
+    bg.activityNotice=(phase=="input-error"or phase=="release-pending")and" · 비활동 방지 입력 재시도 중"or""
+end
+-- ACTIVITY-OWNER END
+end
+
+end
 bg.scheduler=bg.schedulerFactory(function(now,dt)
     if not alive then return end
     bg.updates=bg.updates+1
@@ -9153,6 +9385,7 @@ task.spawn(function()
     while alive do
         task.wait(0.05)
         local now=os.clock()
+        bg.updateActivityGuards(now)
         if running and now-bg.heartbeatAt>0.1 then
             local ok,err=pcall(bg.scheduler.update,bg.scheduler,now,now-last)
             if not ok then stop(tostring(err),true)end
@@ -9164,10 +9397,11 @@ local reportAt=0
 connect(RunService.Heartbeat,function(dt)
     local now=os.clock()
     bg.heartbeatAt=now
+    bg.updateActivityGuards(now)
     if alive and bg.deviceIndicatorReady and bg.deviceIndicator then bg.deviceIndicator:update(now)end
     local ok,err=pcall(bg.scheduler.update,bg.scheduler,now,dt)
     if not ok then stop(tostring(err),true)end
-    ui:update({running=running,stage=stage,reason=reason..(bg.ffa:active()and bg.ffa.notice and(" · "..bg.ffa.notice)or ""),targetName=targetName,aimRegion=aimRegion,repeatMatches=cfg.repeatMatches,gunSlot=bg.tactics.lastSnapshot and bg.tactics.lastSnapshot.equippedSlot})
+    ui:update({running=running,stage=stage,reason=reason..(bg.ffa:active()and bg.ffa.notice and(" · "..bg.ffa.notice)or "")..(bg.activityNotice or ""),targetName=targetName,aimRegion=aimRegion,repeatMatches=cfg.repeatMatches,gunSlot=bg.tactics.lastSnapshot and bg.tactics.lastSnapshot.equippedSlot})
     if now>=(bg.catalogRefreshAt or 0)then
         bg.catalogRefreshAt=now+2
         local model=bg.catalog:refresh()
@@ -9185,7 +9419,7 @@ connect(RunService.Heartbeat,function(dt)
             end
             local keyNames={}
             for key in pairs(moveKeys) do keyNames[#keyNames+1]=string.char(key) end
-            writefile("fps-autoplay-runtime.json",Http:JSONEncode({build="2.8.4-motion-recovery-population",placeId=game.PlaceId,jobId=game.JobId,running=running,stage=stage,reason=reason,teleporting=teleporting,queued=queued,inputReady=controlReady(),nativeFocus=focus(),combatUiState=matchUiState(),combatSettings={head=cfg.head,body=cfg.body,miss=cfg.miss,reaction=cfg.reaction,aimInterval=cfg.aimInterval,aimSpeedPercent=cfg.aimSpeedPercent},tactics=bg.tactics:snapshot(),aimRegion=aimRegion,preferredMap=cfg.preferredMap,playStyle=cfg.playStyle,reloadSpentPercent=cfg.reloadSpentPercent,matchMode=cfg.matchMode,actualMode=bg.modes:actualMode(),weaponUse=cfg.weaponUse,utilityStyle=cfg.utilityStyle,meleeStyle=cfg.meleeStyle,uiTheme=cfg.uiTheme,uiTransparency=cfg.uiTransparency,utilityStyles=bg.utilityStyles:snapshot(),flashViewBlocked=bg.flashViewBlocked,mapAutomation=bg.maps:snapshot(),mapVoteSent=mapVoteButton~=nil,movementBackend="game-keyboard-and-Humanoid.Move",localInput=bg.input:snapshot(),gameInput=bg.provider:snapshot(),gameUI=bg.ui:snapshot(),primary=bg.primary,slideInputError=bg.slideInputError,slideRejects=bg.slideRejects,scheduler={updates=bg.updates,renderFrames=bg.renderFrames,renderAge=os.clock()-bg.renderAt,heartbeatAge=os.clock()-bg.heartbeatAt},adapterError=bg.error,deviceIndicator=bg.deviceIndicator and bg.deviceIndicator:snapshot(),recovery=recovery and recovery:snapshot(),navigation=bg.wall:snapshot(),aimTelemetry=aimTelemetry,slideJump=slideJump:snapshot(),slideMovement=slideTelemetry,loadoutDebug=loadoutDebug,selectedWeapons=cfg.loadout,uiToggleKey=cfg.uiToggleKey,window=ui:getWindowState(),fireBackend=fireBackend,virtualInputManager=VIM~=nil,detection=detection,firePresses=firePresses,movementKeys=keyNames,visibleButtons=buttons,logs=logs}))
+            writefile("fps-autoplay-runtime.json",Http:JSONEncode({build="2.8.5-engine-activity-progress",placeId=game.PlaceId,jobId=game.JobId,running=running,stage=stage,reason=reason,teleporting=teleporting,queued=queued,inputReady=controlReady(),nativeFocus=focus(),combatUiState=matchUiState(),combatSettings={head=cfg.head,body=cfg.body,miss=cfg.miss,reaction=cfg.reaction,aimInterval=cfg.aimInterval,aimSpeedPercent=cfg.aimSpeedPercent},tactics=bg.tactics:snapshot(),aimRegion=aimRegion,preferredMap=cfg.preferredMap,playStyle=cfg.playStyle,reloadSpentPercent=cfg.reloadSpentPercent,matchMode=cfg.matchMode,actualMode=bg.modes:actualMode(),weaponUse=cfg.weaponUse,utilityStyle=cfg.utilityStyle,meleeStyle=cfg.meleeStyle,uiTheme=cfg.uiTheme,uiTransparency=cfg.uiTransparency,utilityStyles=bg.utilityStyles:snapshot(),flashViewBlocked=bg.flashViewBlocked,mapAutomation=bg.maps:snapshot(),mapVoteSent=mapVoteButton~=nil,movementBackend="game-keyboard-and-Humanoid.Move",localInput=bg.input:snapshot(),gameInput=bg.provider:snapshot(),gameUI=bg.ui:snapshot(),primary=bg.primary,slideInputError=bg.slideInputError,slideRejects=bg.slideRejects,scheduler={updates=bg.updates,renderFrames=bg.renderFrames,renderAge=os.clock()-bg.renderAt,heartbeatAge=os.clock()-bg.heartbeatAt},adapterError=bg.error,activityGuard=bg.activityGuard and bg.activityGuard:snapshot(),progressGuard=bg.progressGuard and bg.progressGuard:snapshot(),activityError=bg.activityError,progressError=bg.progressError,deviceIndicator=bg.deviceIndicator and bg.deviceIndicator:snapshot(),recovery=recovery and recovery:snapshot(),navigation=bg.wall:snapshot(),aimTelemetry=aimTelemetry,slideJump=slideJump:snapshot(),slideMovement=slideTelemetry,loadoutDebug=loadoutDebug,selectedWeapons=cfg.loadout,uiToggleKey=cfg.uiToggleKey,window=ui:getWindowState(),fireBackend=fireBackend,virtualInputManager=VIM~=nil,detection=detection,firePresses=firePresses,movementKeys=keyNames,visibleButtons=buttons,logs=logs}))
         end)
     end
 end)
@@ -9219,6 +9453,9 @@ local function destroy(preserveIntent)
     stop("종료",preserveIntent==true)
     alive=false
     if recovery then recovery:destroy();if env.FPSAutoplayRecovery==recovery then env.FPSAutoplayRecovery=nil end end
+    if bg.activityGuard then bg.activityGuard:destroy()end
+    if bg.progressGuard then bg.progressGuard:destroy()end
+    if bg.activityPulse then bg.activityPulse:destroy()end
     if bg.deviceIndicator then bg.deviceIndicator:destroy()end
     if bg.windowBinding then bg.windowBinding:destroy()end
     if bg.utilityStyles then bg.utilityStyles:destroy();bg.utilityFlashItems={}end
@@ -9261,7 +9498,7 @@ end,
 recoveryFailed=function(message)
     if not alive or not running then return false end
     teleporting=false;setStage("로비 복구 재시도",tostring(message));return true
-end,snapshot=function()return {running=running,stage=stage,reason=reason,detection=detection,aimTelemetry=aimTelemetry,slideMovement=slideTelemetry,settingsSave=bg.settingsSave,aimSpeedPercent=cfg.aimSpeedPercent,ffaSpawn={nativeReady=bg.ffa.nativeSpawnReady==true,wakes=bg.ffa.spawnWakes or 0,readyAt=bg.ffa.spawnReadyAt},deviceIndicator=bg.deviceIndicator and bg.deviceIndicator:snapshot(),manualActivation=true,automationEnabled=automationEnabled,serverHop=bg.scoreHop and bg.scoreHop:snapshot(),gameInput=bg.provider:snapshot(),gameUI=bg.ui:snapshot(),updates=bg.updates,error=bg.error,navigation=bg.wall:snapshot(),recovery=recovery and recovery:snapshot(),tactics=bg.tactics:snapshot(),slideJump=slideJump:snapshot(),aimRegion=aimRegion,movement={x=movement.X,z=movement.Z},uiState=matchUiState(),placeId=game.PlaceId,loadout=bg.catalog:normalizeSelection(cfg.loadout),ffaLoadout=bg.ffa.resolved,ffaLoadoutNotice=bg.ffa.notice,
+end,snapshot=function()return {running=running,stage=stage,reason=reason,detection=detection,aimTelemetry=aimTelemetry,slideMovement=slideTelemetry,settingsSave=bg.settingsSave,activityGuard=bg.activityGuard and bg.activityGuard:snapshot(),progressGuard=bg.progressGuard and bg.progressGuard:snapshot(),aimSpeedPercent=cfg.aimSpeedPercent,ffaSpawn={nativeReady=bg.ffa.nativeSpawnReady==true,wakes=bg.ffa.spawnWakes or 0,readyAt=bg.ffa.spawnReadyAt},deviceIndicator=bg.deviceIndicator and bg.deviceIndicator:snapshot(),manualActivation=true,automationEnabled=automationEnabled,serverHop=bg.scoreHop and bg.scoreHop:snapshot(),gameInput=bg.provider:snapshot(),gameUI=bg.ui:snapshot(),updates=bg.updates,error=bg.error,navigation=bg.wall:snapshot(),recovery=recovery and recovery:snapshot(),tactics=bg.tactics:snapshot(),slideJump=slideJump:snapshot(),aimRegion=aimRegion,movement={x=movement.X,z=movement.Z},uiState=matchUiState(),placeId=game.PlaceId,loadout=bg.catalog:normalizeSelection(cfg.loadout),ffaLoadout=bg.ffa.resolved,ffaLoadoutNotice=bg.ffa.notice,
 loadoutState=bg.fixedLoadout:snapshot(),window=ui:getWindowState(),uiToggleKey=cfg.uiToggleKey,
 playStyle=cfg.playStyle,reloadSpentPercent=cfg.reloadSpentPercent,preferredMap=cfg.preferredMap,maps=bg.maps:snapshot(),matchMode=cfg.matchMode,actualMode=bg.modes:actualMode(),
 weaponUse=cfg.weaponUse,utilityStyle=cfg.utilityStyle,meleeStyle=cfg.meleeStyle,uiTheme=cfg.uiTheme,uiTransparency=cfg.uiTransparency,
@@ -9321,6 +9558,8 @@ if recovery then recovery:setEnabled(running)end
 -- Start only after the complete controller has initialized; Off still shows mobile.
 bg.deviceIndicatorReady=true
 if bg.deviceIndicator then bg.deviceIndicator:update(os.clock())end
+bg.activityGuardsReady=true
+bg.updateActivityGuards(os.clock())
 ]====]
 local env=type(getgenv)=="function" and getgenv() or _G
 env.FPSAutoplayBundledSource=source
